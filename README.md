@@ -25,7 +25,7 @@ Vercel has no permanent disk, so sign-ups and results are saved in a Google Shee
 |---|---|
 | `SHEET_URL` | The web app address from step 5. |
 | `SHEET_SECRET` | The password from step 3. |
-| `ADMIN_KEY` | A different long random password, 16 characters or more. It opens `/admin`. |
+| `ADMIN_KEY` | A different long random password, 16 characters or more. It opens `/admin`. `ADMIN_KEY1` works too, and wins if both are set. |
 
 The two tabs are created by themselves on first use. You can read them and delete rows, but do not move or rename the columns. If you change the script later, use **Deploy > Manage deployments > Edit > New version**, which keeps the same address.
 

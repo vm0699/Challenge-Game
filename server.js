@@ -18,7 +18,7 @@ const { SHEET_URL, SHEET_SECRET } = process.env;
 
 // The admin key comes from ADMIN_KEY, or is generated once into admin-key.txt.
 const keyFile = path.join(DATA, 'admin-key.txt');
-let ADMIN_KEY = process.env.ADMIN_KEY;
+let ADMIN_KEY = process.env.ADMIN_KEY1 || process.env.ADMIN_KEY; // the Vercel project uses ADMIN_KEY1
 let store = null;
 const problems = [];
 if (ADMIN_KEY && ADMIN_KEY.length < 16) problems.push('ADMIN_KEY must be at least 16 characters.');
@@ -200,7 +200,7 @@ if (STANDALONE) {
   server.requestTimeout = 15000;
   server.listen(PORT, () => {
     const at = `http://localhost:${server.address().port}`;
-    console.log(`Site:   ${at}\nMatch:  ${at}/match\nAdmin:  ${at}/admin  (key: ${process.env.ADMIN_KEY ? 'from ADMIN_KEY' : 'saved in ' + keyFile})`);
+    console.log(`Site:   ${at}\nMatch:  ${at}/match\nAdmin:  ${at}/admin  (key: ${process.env.ADMIN_KEY1 || process.env.ADMIN_KEY ? 'from ADMIN_KEY' : 'saved in ' + keyFile})`);
   });
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 5000).unref(); });
 }
