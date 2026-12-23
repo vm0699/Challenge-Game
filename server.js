@@ -1,27 +1,38 @@
-// Zero-dependency server: serves /public, stores challengers and results in DATA_DIR.
+// Zero-dependency server: serves /public, stores challengers and results in DATA_DIR or a Google Sheet.
+// Run it with `node server.js`, or let Vercel load it as a function (vercel.json).
 // Settings (environment variables) are described in README.md.
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { fileStore, sheetStore } = require('./store');
 
 const PORT = process.env.PORT || 4321;
 const PUBLIC = path.join(__dirname, 'public');
 const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
-const TRUST_PROXY = process.env.TRUST_PROXY === '1';
-const SITE_URL = (process.env.SITE_URL || '').replace(/\/+$/, '');
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || !!process.env.VERCEL;
+const SITE_URL = (process.env.SITE_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : '')).replace(/\/+$/, '');
 const HOUR = 3600e3;
-const MAX_CHALLENGERS = 5000;
-fs.mkdirSync(DATA, { recursive: true });
+const STANDALONE = require.main === module; // false on Vercel, which has no permanent disk
+const { SHEET_URL, SHEET_SECRET } = process.env;
 
 // The admin key comes from ADMIN_KEY, or is generated once into admin-key.txt.
 const keyFile = path.join(DATA, 'admin-key.txt');
 let ADMIN_KEY = process.env.ADMIN_KEY;
-if (ADMIN_KEY && ADMIN_KEY.length < 16) {
-  console.error('ADMIN_KEY must be at least 16 characters.');
-  process.exit(1);
+let store = null;
+const problems = [];
+if (ADMIN_KEY && ADMIN_KEY.length < 16) problems.push('ADMIN_KEY must be at least 16 characters.');
+if (SHEET_URL && !SHEET_SECRET) problems.push('SHEET_URL is set, so SHEET_SECRET is needed too.');
+if (!STANDALONE && !SHEET_URL) problems.push('SHEET_URL and SHEET_SECRET are needed to save anything here.');
+if (!STANDALONE && !ADMIN_KEY) problems.push('ADMIN_KEY is needed to open the admin page.');
+if (problems.length) {
+  problems.forEach((p) => console.error(p));
+  if (STANDALONE) process.exit(1); // on Vercel the pages still load, and saving answers "not set up"
 }
-if (!ADMIN_KEY) {
+if (SHEET_URL && SHEET_SECRET) store = sheetStore(SHEET_URL, SHEET_SECRET);
+else if (STANDALONE) store = fileStore(DATA);
+if (!ADMIN_KEY && STANDALONE) {
+  fs.mkdirSync(DATA, { recursive: true });
   if (!fs.existsSync(keyFile)) fs.writeFileSync(keyFile, crypto.randomBytes(12).toString('hex'), { mode: 0o600 });
   ADMIN_KEY = fs.readFileSync(keyFile, 'utf8').trim();
   if (ADMIN_KEY.length < 16) { console.error(`${keyFile} is empty or too short. Delete it and restart.`); process.exit(1); }
@@ -29,14 +40,15 @@ if (!ADMIN_KEY) {
 
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-const file = (name) => path.join(DATA, name + '.json');
-const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(fs.readFileSync(file(name), 'utf8')) : []);
-function save(name, rows) { // write then rename, so a crash never leaves half a file
-  fs.writeFileSync(file(name) + '.tmp', JSON.stringify(rows, null, 2), { mode: 0o600 });
-  fs.renameSync(file(name) + '.tmp', file(name));
+function db() {
+  if (!store) throw new HttpError(503, 'This site is not fully set up yet. Try again later.');
+  return store;
 }
-for (const name of ['challengers', 'results']) {
-  if (!Array.isArray(load(name))) throw new Error(`${file(name)} is damaged. Restore it from a backup.`);
+// The public score is remembered for 30 seconds, because reading a sheet is slow.
+let score = null;
+async function publicResults() {
+  if (!score || Date.now() - score.at > 30e3) score = { at: Date.now(), rows: await db().list('results') };
+  return score.rows;
 }
 
 const HEADERS = {
@@ -68,6 +80,7 @@ const hit = (key) => hits.set(key, [...recent(key), Date.now()]);
 setInterval(() => { for (const key of hits.keys()) if (!recent(key).length) hits.delete(key); }, 10 * 60e3).unref();
 
 function requireAdmin(req) {
+  if (!ADMIN_KEY || ADMIN_KEY.length < 16) throw new HttpError(503, 'Set ADMIN_KEY (16 characters or more) on the host first.');
   const key = 'admin ' + clientIp(req);
   if (recent(key).length >= 20) throw new HttpError(429, 'Too many wrong keys. Try again in an hour.');
   const hash = (s) => crypto.createHash('sha256').update(String(s)).digest();
@@ -94,7 +107,7 @@ async function readBody(req) {
 async function api(req, res, route) {
   const key = req.method + ' ' + route;
   if (key === 'GET /api/health') return json(res, 200, { ok: true });
-  if (key === 'GET /api/results') return json(res, 200, load('results'));
+  if (key === 'GET /api/results') return json(res, 200, req.headers['x-admin-key'] ? await db().list('results') : await publicResults());
 
   if (key === 'POST /api/challengers') {
     const b = await readBody(req);
@@ -109,27 +122,25 @@ async function api(req, res, route) {
     if (!/^(@?[\w.]{2,30}|[^\s@]+@[^\s@]+\.[^\s@]+|https:\/\/(www\.)?instagram\.com\/\S+)$/i.test(row.contact)) throw new HttpError(400, 'Enter an email address or an Instagram name, so I can reach you.');
     if (row.problem === 'My own topic' && !row.topic) throw new HttpError(400, 'Tell me your topic.');
     if (b.consent !== true) throw new HttpError(400, 'You need to be 18 or older and agree to being filmed.');
-    const rows = load('challengers');
-    if (rows.some((r) => r.contact.toLowerCase() === row.contact.toLowerCase() && ['new', 'booked'].includes(r.status))) throw new HttpError(409, 'You already have a challenge waiting. I’ll message you soon.');
     const ip = 'signup ' + clientIp(req);
-    if (recent(ip).length >= 10) throw new HttpError(429, 'Too many sign-ups from here. Try again in an hour.');
-    if (rows.length >= MAX_CHALLENGERS) throw new HttpError(503, 'Sign-ups are full right now. Try again later.');
+    const limited = new HttpError(429, 'Too many sign-ups from here. Try again in an hour.');
+    if (recent(ip).length >= 10) throw limited;
+    // The sheet counts too, since Vercel may run several copies of this server. It only gets a scrambled address.
+    const saved = await db().add('challengers', row, crypto.createHmac('sha256', ADMIN_KEY || '').update(ip).digest('hex'));
+    if (saved === 'duplicate') throw new HttpError(409, 'You already have a challenge waiting. I’ll message you soon.');
+    if (saved === 'full') throw new HttpError(503, 'Sign-ups are full right now. Try again later.');
+    if (saved === 'limited') throw limited;
     hit(ip);
-    save('challengers', [...rows, row]);
     return json(res, 201, { ok: true });
   }
 
   requireAdmin(req);
-  if (key === 'GET /api/challengers') return json(res, 200, load('challengers'));
+  if (key === 'GET /api/challengers') return json(res, 200, await db().list('challengers'));
 
   if (key === 'POST /api/status') {
     const b = await readBody(req);
     if (!['new', 'booked', 'done', 'passed'].includes(b.status)) throw new HttpError(400, 'Unknown status.');
-    const rows = load('challengers');
-    const row = rows.find((r) => r.id === b.id);
-    if (!row) throw new HttpError(404, 'Challenger not found.');
-    row.status = b.status;
-    save('challengers', rows);
+    if (!(await db().setStatus(text(b.id, 80), b.status))) throw new HttpError(404, 'Challenger not found.');
     return json(res, 200, { ok: true });
   }
 
@@ -138,16 +149,15 @@ async function api(req, res, route) {
     const row = { id: crypto.randomUUID(), at: new Date().toISOString(), name: text(b.name, 80), problem: text(b.problem, 80), winner: b.winner, video: text(b.video, 300) };
     if (!row.name || !row.problem || !['me', 'them'].includes(row.winner)) throw new HttpError(400, 'Add a name, challenge and winner.');
     if (row.video && !(URL.canParse(row.video) && new URL(row.video).protocol === 'https:')) throw new HttpError(400, 'The video link must start with https://');
-    save('results', [...load('results'), row]);
+    await db().add('results', row);
+    score = null;
     return json(res, 201, { ok: true });
   }
 
   const del = route.match(/^\/api\/(results|challengers)\/([\w-]+)$/);
   if (req.method === 'DELETE' && del) {
-    const rows = load(del[1]);
-    const rest = rows.filter((r) => r.id !== del[2]);
-    if (rest.length === rows.length) throw new HttpError(404, 'That was already deleted.');
-    save(del[1], rest);
+    if (!(await db().remove(del[1], del[2]))) throw new HttpError(404, 'That was already deleted.');
+    score = null;
     return json(res, 200, { ok: true });
   }
   throw new HttpError(404, 'Not found.');
@@ -169,7 +179,7 @@ async function page(req, res, route) {
   res.end(req.method === 'HEAD' ? undefined : body);
 }
 
-const server = http.createServer(async (req, res) => {
+async function handler(req, res) {
   try {
     for (const [name, value] of Object.entries(HEADERS)) res.setHeader(name, value);
     if (TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https') res.setHeader('Strict-Transport-Security', 'max-age=31536000');
@@ -182,10 +192,15 @@ const server = http.createServer(async (req, res) => {
     if (e.status === 413) res.setHeader('Connection', 'close');
     json(res, e.status || 500, { error: e.status ? e.message : 'Something broke on our side. Try again in a minute.' });
   }
-});
-server.requestTimeout = 15000;
-server.listen(PORT, () => {
-  const at = `http://localhost:${server.address().port}`;
-  console.log(`Site:   ${at}\nMatch:  ${at}/match\nAdmin:  ${at}/admin  (key: ${process.env.ADMIN_KEY ? 'from ADMIN_KEY' : 'saved in ' + keyFile})`);
-});
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 5000).unref(); });
+}
+module.exports = handler;
+
+if (STANDALONE) {
+  const server = http.createServer(handler);
+  server.requestTimeout = 15000;
+  server.listen(PORT, () => {
+    const at = `http://localhost:${server.address().port}`;
+    console.log(`Site:   ${at}\nMatch:  ${at}/match\nAdmin:  ${at}/admin  (key: ${process.env.ADMIN_KEY ? 'from ADMIN_KEY' : 'saved in ' + keyFile})`);
+  });
+  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 5000).unref(); });
+}
